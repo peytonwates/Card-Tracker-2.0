@@ -6,6 +6,8 @@ STATUS_SOLD = "SOLD"
 STATUS_TRADED = "TRADED"
 STATUS_GRADING = "GRADING"
 STATUS_RETURNED = "RETURNED"
+STATUS_INTAKE = "INTAKE"
+STATUS_RELIST = "RELIST"
 
 PRODUCT_TYPE_OPTIONS = ["Card", "Sealed", "Graded Card"]
 CARD_TYPE_OPTIONS = ["Pokemon", "Sports"]
@@ -118,6 +120,27 @@ EBAY_LISTING_COLUMNS = [
     "listing_id", "listing_status", "price", "currency", "marketplace_id", "last_synced_at", "raw_json",
 ]
 
+EBAY_PURCHASE_COLUMNS = [
+    "ebay_order_id",
+    "ebay_line_item_id",
+    "ebay_item_id",
+    "title",
+    "seller",
+    "purchase_date",
+    "quantity",
+    "item_price",
+    "shipping",
+    "tax",
+    "total_paid",
+    "currency",
+    "order_status",
+    "inventory_id",
+    "sync_status",
+    "inspection_result",
+    "created_at",
+    "updated_at",
+]
+
 HEADER_ALIASES = {
     "inventory_id": ["inventory_id", "Inventory ID", "inv_id"],
     "image_url": ["image_url", "Image URL", "image", "Image"],
@@ -132,6 +155,23 @@ HEADER_ALIASES = {
     "card_subtype": ["card_subtype", "Card Subtype"],
     "grading_company": ["grading_company", "Grading Company", "company"],
     "grade": ["grade", "Grade", "received_grade", "returned_grade"],
+    "received_grade": ["received_grade", "Received Grade", "returned_grade", "Returned Grade"],
+    "grading_row_id": ["grading_row_id", "Grading Row ID"],
+    "submission_id": ["submission_id", "Submission ID"],
+    "submission_date": ["submission_date", "Submission Date"],
+    "estimated_return_date": ["estimated_return_date", "Estimated Return Date"],
+    "returned_date": ["returned_date", "Returned Date"],
+    "purchase_total": ["purchase_total", "Purchase Total"],
+    "grading_fee_initial": ["grading_fee_initial", "Grading Fee Initial"],
+    "grading_fee_per_card": ["grading_fee_per_card", "Grading Fee Per Card"],
+    "additional_costs": ["additional_costs", "Additional Costs"],
+    "extra_costs": ["extra_costs", "Extra Costs"],
+    "total_grading_cost": ["total_grading_cost", "Total Grading Cost"],
+    "psa9_price": ["psa9_price", "PSA 9", "PSA 9 Price", "Grade 9", "Grade 9 Price"],
+    "psa10_price": ["psa10_price", "PSA 10", "PSA 10 Price", "Grade 10", "Grade 10 Price"],
+    "synced_to_inventory": ["synced_to_inventory", "Synced To Inventory"],
+    "notes": ["notes", "Notes"],
+    "quantity": ["quantity", "Quantity", "qty"],
     "reference_link": ["reference_link", "Reference Link", "Reference link"],
     "purchase_date": ["purchase_date", "Purchase Date"],
     "purchased_from": ["purchased_from", "Purchased From", "Purchased from"],
@@ -164,6 +204,6 @@ NUMERIC_COLUMNS = {
     "purchase_price", "shipping", "tax", "total_price", "grading_fee", "total_cost",
     "market_price", "market_value", "list_price", "sold_price", "fees", "fees_total",
     "shipping_charged", "net_proceeds", "profit", "sticker_price", "amount", "miles",
-    "parking_tolls", "quantity", "gross_paid", "price", "grading_fee_initial", "grading_fee_per_card",
+    "parking_tolls", "quantity", "gross_paid", "price", "item_price", "total_paid", "grading_fee_initial", "grading_fee_per_card",
     "additional_costs", "extra_costs", "total_grading_cost", "psa9_price", "psa10_price", "purchase_total",
 }

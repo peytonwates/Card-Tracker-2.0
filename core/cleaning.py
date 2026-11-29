@@ -30,18 +30,38 @@ def norm_header(s: str) -> str:
     return re.sub(r"_+", "_", s).strip("_")
 
 
-def canonical_header(h: str) -> str:
+def canonical_header(h: str, prefer: list[str] | None = None) -> str:
+    """Map a sheet header to the app's column name.
+
+    When a schema is provided, a header that already matches a requested column
+    keeps that name. That lets grading keep `received_grade` even though older
+    inventory sheets used the same text as an alias for `grade`.
+    """
     hn = norm_header(h)
-    for internal, aliases in HEADER_ALIASES.items():
-        if hn == norm_header(internal):
-            return internal
-        for alias in aliases:
-            if hn == norm_header(alias):
+    prefer_norms = {norm_header(name): name for name in (prefer or [])}
+    if hn in prefer_norms:
+        return prefer_norms[hn]
+
+    def alias_target() -> str:
+        for internal, aliases in HEADER_ALIASES.items():
+            if any(hn == norm_header(alias) for alias in aliases):
                 return internal
-    return hn
+        return ""
+
+    if prefer_norms:
+        target = alias_target()
+        if target and norm_header(target) in prefer_norms:
+            return prefer_norms[norm_header(target)]
+
+    internals = {norm_header(name): name for name in HEADER_ALIASES}
+    if hn in internals:
+        return internals[hn]
+
+    target = alias_target()
+    return target or hn
 
 
-def normalize_headers(df: pd.DataFrame) -> pd.DataFrame:
+def normalize_headers(df: pd.DataFrame, prefer: list[str] | None = None) -> pd.DataFrame:
     if df is None or df.empty:
         return pd.DataFrame() if df is None else df.copy()
 
@@ -50,7 +70,7 @@ def normalize_headers(df: pd.DataFrame) -> pd.DataFrame:
     seen = {}
 
     for c in out.columns:
-        cc = canonical_header(c)
+        cc = canonical_header(c, prefer=prefer)
         seen[cc] = seen.get(cc, 0) + 1
         new_cols.append(cc if seen[cc] == 1 else f"{cc}__dup{seen[cc]}")
 
@@ -105,7 +125,7 @@ def to_money(x) -> float:
 
 
 def ensure_columns(df: pd.DataFrame, columns: list[str]) -> pd.DataFrame:
-    out = normalize_headers(df) if df is not None else pd.DataFrame()
+    out = normalize_headers(df, prefer=columns) if df is not None else pd.DataFrame()
 
     for c in columns:
         if c not in out.columns:

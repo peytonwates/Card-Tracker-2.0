@@ -12,6 +12,8 @@ import gspread
 from gspread.exceptions import APIError, WorksheetNotFound, SpreadsheetNotFound
 from google.oauth2.service_account import Credentials
 
+from .headers import apply_row_update, exact_duplicate_headers, header_indexes, project_append_row
+
 
 def _secret(*names: str, default=None):
     for name in names:
@@ -145,18 +147,34 @@ def get_ws_name(secret_name: str, default: str) -> str:
     return str(_secret(secret_name, default=default) or default).strip()
 
 
-def get_or_create_ws(ws_name: str, headers: list[str] | None = None, rows: int = 1000, cols: int = 30):
+def open_worksheet(ws_name: str):
+    """Return an existing worksheet. Never creates a tab or edits row 1."""
     sh = get_spreadsheet()
     try:
-        ws = with_backoff(lambda: sh.worksheet(ws_name))
+        return with_backoff(lambda: sh.worksheet(ws_name))
     except WorksheetNotFound:
-        ws = with_backoff(lambda: sh.add_worksheet(title=ws_name, rows=rows, cols=max(cols, len(headers or []) + 5)))
-        if headers:
-            with_backoff(lambda: ws.update(values=[headers], range_name="1:1", value_input_option="USER_ENTERED"))
-        return ws
+        return None
+
+
+def create_worksheet(ws_name: str, headers: list[str], rows: int = 1000, cols: int = 30):
+    """Create a tab only when it is missing. An existing header row is left unchanged."""
+    existing = open_worksheet(ws_name)
+    if existing is not None:
+        return existing
+    sh = get_spreadsheet()
+    ws = with_backoff(lambda: sh.add_worksheet(title=ws_name, rows=rows, cols=max(cols, len(headers or []) + 5)))
     if headers:
-        ensure_headers(ws, headers)
+        with_backoff(lambda: ws.update(values=[headers], range_name="1:1", value_input_option="USER_ENTERED"))
     return ws
+
+
+def get_or_create_ws(ws_name: str, headers: list[str] | None = None, rows: int = 1000, cols: int = 30):
+    """Open a worksheet, creating it once when missing.
+
+    Existing header rows are never extended. Callers that only need to read
+    should use open_worksheet / read_sheet instead.
+    """
+    return create_worksheet(ws_name, list(headers or []), rows=rows, cols=cols)
 
 
 def _dedupe_headers(headers: Iterable[str]) -> list[str]:
@@ -173,24 +191,18 @@ def _strip_dup_suffix(h: str) -> str:
     return re.sub(r"__dup\d+$", "", str(h or "").strip())
 
 
-def ensure_headers(ws, needed_headers: list[str]) -> list[str]:
+def ensure_headers(ws, needed_headers: list[str] | None = None) -> list[str]:
+    """Return the live header row. This used to append missing names; it no longer does."""
+    del needed_headers
     existing = with_backoff(lambda: ws.row_values(1))
-    if not existing:
-        with_backoff(lambda: ws.update(values=[needed_headers], range_name="1:1", value_input_option="USER_ENTERED"))
-        return needed_headers
-    existing_clean = [str(x or "").strip() for x in existing]
-    existing_base = {_strip_dup_suffix(x) for x in existing_clean}
-    additions = [h for h in needed_headers if h not in existing_base]
-    if additions:
-        new_headers = existing_clean + additions
-        with_backoff(lambda: ws.update(values=[new_headers], range_name="1:1", value_input_option="USER_ENTERED"))
-        return new_headers
-    return existing_clean
+    return [str(x or "").strip() for x in existing]
 
 
 @st.cache_data(ttl=45, show_spinner=False)
 def read_sheet(ws_name: str, headers: tuple[str, ...] | None = None) -> pd.DataFrame:
-    ws = get_or_create_ws(ws_name, list(headers) if headers else None)
+    ws = open_worksheet(ws_name)
+    if ws is None:
+        return pd.DataFrame(columns=list(headers or []))
     values = with_backoff(lambda: ws.get_all_values())
     if not values or not values[0]:
         return pd.DataFrame(columns=list(headers or []))
@@ -207,6 +219,8 @@ def read_sheet(ws_name: str, headers: tuple[str, ...] | None = None) -> pd.DataF
         if any(str(x).strip() for x in r):
             rows.append(r)
     df = pd.DataFrame(rows, columns=header)
+    df.attrs["duplicate_headers"] = exact_duplicate_headers(raw_header)
+    df.attrs["worksheet_name"] = ws_name
     if headers:
         for h in headers:
             if h not in df.columns:
@@ -234,6 +248,19 @@ def _last_nonempty_row(values: list[list[str]]) -> int:
     return last_row
 
 
+def _warn_sheet(message: str) -> None:
+    st.warning(message)
+
+
+def call_sheet_write(action):
+    """Run a sheet write. A schema or key error is shown instead of crashing the page."""
+    try:
+        return action()
+    except ValueError as exc:
+        st.error(str(exc))
+        st.stop()
+
+
 def append_rows(ws_name: str, headers: list[str], rows: list[dict]):
     """Safely insert new rows below the physical last non-empty worksheet row.
 
@@ -241,33 +268,43 @@ def append_rows(ws_name: str, headers: list[str], rows: list[dict]):
     Google Sheets append operations use logical-table detection. On a worksheet
     with gaps, that can select an insertion point before the actual last data row.
     insert_rows() is used here so existing rows are shifted rather than overwritten.
+
+    `headers` is only a hint for the caller. This function does not add columns.
     """
+    del headers
     if not rows:
         return
 
-    ws = get_or_create_ws(ws_name, headers)
-    sheet_headers = ensure_headers(ws, headers)
-
-    if not sheet_headers:
-        raise ValueError(f"Worksheet {ws_name!r} has no header row; refusing to add rows.")
-
-    normalized_headers = [str(h or "").strip() for h in sheet_headers]
-    duplicate_headers = sorted(
-        {h for h in normalized_headers if h and normalized_headers.count(h) > 1}
-    )
-    if duplicate_headers:
+    ws = open_worksheet(ws_name)
+    if ws is None:
         raise ValueError(
-            "Worksheet contains duplicate header name(s): "
-            + ", ".join(duplicate_headers)
-            + ". Refusing to add rows until the header row is corrected."
+            f"Worksheet {ws_name!r} does not exist. Refusing to create it or add columns."
         )
 
-    values_to_write = [
-        [row.get(_strip_dup_suffix(h), row.get(h, "")) for h in sheet_headers]
-        for row in rows
-    ]
-
     existing_values = with_backoff(lambda: ws.get_all_values())
+    if not existing_values or not any(str(cell or "").strip() for cell in existing_values[0]):
+        raise ValueError(f"Worksheet {ws_name!r} has no header row; refusing to add rows or columns.")
+
+    sheet_headers = [str(h or "").strip() for h in existing_values[0]]
+    duplicate_headers = exact_duplicate_headers(sheet_headers)
+    if duplicate_headers:
+        _warn_sheet(
+            f"{ws_name} has duplicate columns ({', '.join(duplicate_headers)}). "
+            "New rows were written to the first matching column. No columns were added or deleted."
+        )
+
+    skipped: set[str] = set()
+    values_to_write = []
+    for row in rows:
+        projected, row_skipped = project_append_row(sheet_headers, row)
+        values_to_write.append(projected)
+        skipped.update(row_skipped)
+    if skipped:
+        _warn_sheet(
+            f"Skipped fields with no matching column on {ws_name}: {', '.join(sorted(skipped))}. "
+            "No columns were added."
+        )
+
     last_used_row = _last_nonempty_row(existing_values)
     insert_at = max(2, last_used_row + 1)
 
@@ -297,8 +334,24 @@ def append_rows(ws_name: str, headers: list[str], rows: list[dict]):
     clear_read_cache()
 
 
+def _row_key(row: list, key_indexes: list[int]) -> str:
+    for index in key_indexes:
+        if index >= len(row):
+            continue
+        key = str(row[index] or "").strip()
+        if key:
+            return key
+    return ""
+
+
 def update_rows_by_key(ws_name: str, headers: list[str], key_col: str, updates_by_key: dict[str, dict]):
-    """Update existing rows by a unique key, failing closed on ambiguous keys."""
+    """Update existing rows by a unique key.
+
+    The header row is never extended. Fields that do not match an existing
+    column are skipped. Duplicate header names are tolerated by writing the
+    first populated match. Duplicate key values still fail closed.
+    """
+    del headers
     if not updates_by_key:
         return 0
 
@@ -306,37 +359,33 @@ def update_rows_by_key(ws_name: str, headers: list[str], key_col: str, updates_b
     if "" in clean_updates:
         raise ValueError(f"Blank {key_col} supplied to update_rows_by_key; refusing to update.")
 
-    # Persist every potentially updated column in the worksheet header BEFORE any
-    # data row is changed. The prior implementation could extend a data row without
-    # first extending row 1, which caused schema drift and truncated reads.
-    required_headers = list(headers)
-    if key_col not in required_headers:
-        required_headers.append(key_col)
-    for update in clean_updates.values():
-        for col in update.keys():
-            if col not in required_headers:
-                required_headers.append(col)
-
-    ws = get_or_create_ws(ws_name, required_headers)
-    ensure_headers(ws, required_headers)
-    values = with_backoff(lambda: ws.get_all_values())
-    if not values:
-        return 0
-
-    header = [str(x or "").strip() for x in values[0]]
-    if header.count(key_col) != 1:
+    ws = open_worksheet(ws_name)
+    if ws is None:
         raise ValueError(
-            f"Worksheet must contain exactly one {key_col!r} header; found {header.count(key_col)}. "
-            "No rows were updated."
+            f"Worksheet {ws_name!r} does not exist. Refusing to create it or add columns."
         )
 
-    key_idx = header.index(key_col)
+    values = with_backoff(lambda: ws.get_all_values())
+    if not values or not values[0]:
+        raise ValueError(f"Worksheet {ws_name!r} has no header row. No rows were updated and no columns were added.")
 
-    # Build the live key index and reject duplicate nonblank keys. Updating by a
-    # duplicated ID would otherwise modify multiple inventory rows.
+    header = [str(x or "").strip() for x in values[0]]
+    duplicate_headers = exact_duplicate_headers(header)
+    if duplicate_headers:
+        _warn_sheet(
+            f"{ws_name} has duplicate columns ({', '.join(duplicate_headers)}). "
+            "Updates were written to the first populated matching column. No columns were added or deleted."
+        )
+
+    key_indexes = header_indexes(header, key_col)
+    if not key_indexes:
+        raise ValueError(
+            f"Worksheet {ws_name!r} has no {key_col!r} column. No rows were updated and no columns were added."
+        )
+
     key_to_rows: dict[str, list[int]] = {}
     for row_num, row in enumerate(values[1:], start=2):
-        key = str(row[key_idx] if key_idx < len(row) else "").strip()
+        key = _row_key(row, key_indexes)
         if key:
             key_to_rows.setdefault(key, []).append(row_num)
 
@@ -362,22 +411,14 @@ def update_rows_by_key(ws_name: str, headers: list[str], key_col: str, updates_b
 
     last_col = gspread.utils.rowcol_to_a1(1, len(header)).rstrip("1")
     changed = 0
+    skipped: set[str] = set()
     for key, update in clean_updates.items():
         row_num = key_to_rows[key][0]
         original = list(values[row_num - 1])
-        if len(original) < len(header):
-            original += [""] * (len(header) - len(original))
-        elif len(original) > len(header):
-            original = original[: len(header)]
-
-        new_row = list(original)
-        for col, val in update.items():
-            if col not in header:
-                # Should be impossible because required_headers was persisted above.
-                raise RuntimeError(
-                    f"Header {col!r} was not persisted before update; no further rows updated."
-                )
-            new_row[header.index(col)] = val
+        new_row, row_skipped = apply_row_update(header, original, update)
+        skipped.update(row_skipped)
+        if new_row == (original + [""] * max(0, len(header) - len(original)))[: len(header)]:
+            continue
 
         with_backoff(
             lambda rn=row_num, rw=new_row: ws.update(
@@ -387,6 +428,12 @@ def update_rows_by_key(ws_name: str, headers: list[str], key_col: str, updates_b
             )
         )
         changed += 1
+
+    if skipped:
+        _warn_sheet(
+            f"Skipped fields with no matching column on {ws_name}: {', '.join(sorted(skipped))}. "
+            "No columns were added."
+        )
 
     if changed:
         clear_read_cache()

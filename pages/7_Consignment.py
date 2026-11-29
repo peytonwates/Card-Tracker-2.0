@@ -21,6 +21,8 @@ import pandas as pd
 import requests
 import streamlit as st
 
+from core.headers import exact_duplicate_headers, project_append_row
+
 try:
     import gspread
     from google.oauth2.service_account import Credentials
@@ -459,15 +461,8 @@ def get_or_create_worksheet():
         return ws
 
     values = ws.get_all_values()
-    if not values:
+    if not values or not any(str(cell or "").strip() for cell in values[0]):
         ws.update([CONSIGNMENT_COLUMNS], value_input_option="USER_ENTERED")
-        return ws
-
-    headers = values[0]
-    missing = [c for c in CONSIGNMENT_COLUMNS if c not in headers]
-    if missing:
-        new_headers = headers + missing
-        ws.update("1:1", [new_headers], value_input_option="USER_ENTERED")
     return ws
 
 
@@ -505,21 +500,77 @@ def normalize_consignment_df(df: pd.DataFrame) -> pd.DataFrame:
     return recalc_financials(out)
 
 
+def _frame_from_sheet_values(values: list[list]) -> pd.DataFrame:
+    if not values or not values[0]:
+        return pd.DataFrame(columns=CONSIGNMENT_COLUMNS)
+    raw_header = [str(cell or "").strip() for cell in values[0]]
+    duplicates = exact_duplicate_headers(raw_header)
+    if duplicates:
+        st.warning(
+            "consignment has duplicate columns ("
+            + ", ".join(duplicates)
+            + "). The app will use the first matching column and will not add or delete columns."
+        )
+    counts: dict[str, int] = {}
+    header: list[str] = []
+    for index, name in enumerate(raw_header, start=1):
+        base = name or f"unnamed_{index}"
+        counts[base] = counts.get(base, 0) + 1
+        header.append(base if counts[base] == 1 else f"{base}__dup{counts[base]}")
+    width = len(header)
+    rows = []
+    for row in values[1:]:
+        padded = list(row) + [""] * max(0, width - len(row))
+        padded = padded[:width]
+        if any(str(cell).strip() for cell in padded):
+            rows.append(padded)
+    frame = pd.DataFrame(rows, columns=header)
+    merged = pd.DataFrame(index=frame.index)
+    bases: list[str] = []
+    for column in frame.columns:
+        base = re.sub(r"__dup\d+$", "", str(column))
+        if base not in bases:
+            bases.append(base)
+    for base in bases:
+        columns = [column for column in frame.columns if column == base or str(column).startswith(f"{base}__dup")]
+        series = frame[columns[0]].copy()
+        for column in columns[1:]:
+            blank = series.astype(str).str.strip().eq("") | series.isna()
+            series = series.where(~blank, frame[column])
+        merged[base] = series
+    return merged
+
+
+def _live_consignment_headers(ws) -> list[str]:
+    values = ws.get_all_values()
+    if not values or not any(str(cell or "").strip() for cell in values[0]):
+        return list(CONSIGNMENT_COLUMNS)
+    return [str(cell or "").strip() for cell in values[0]]
+
+
 def load_consignment_df() -> pd.DataFrame:
     ws = get_or_create_worksheet()
-    records = ws.get_all_records(default_blank="")
-    df = pd.DataFrame(records)
-    return normalize_consignment_df(df)
+    values = ws.get_all_values()
+    return normalize_consignment_df(_frame_from_sheet_values(values))
 
 
 def write_consignment_df(df: pd.DataFrame) -> None:
     ws = get_or_create_worksheet()
     out = normalize_consignment_df(df)
-    # Send clean strings to Google Sheets, but do not turn calculated blanks into "nan".
     out = out.where(pd.notna(out), "")
-    values = [CONSIGNMENT_COLUMNS] + out[CONSIGNMENT_COLUMNS].astype(object).values.tolist()
-    ws.clear()
-    ws.update(values, value_input_option="USER_ENTERED")
+    headers = _live_consignment_headers(ws)
+    body = [
+        project_append_row(headers, record)[0]
+        for record in out.to_dict(orient="records")
+    ]
+    existing = ws.get_all_values()
+    if body:
+        ws.update(values=body, range_name="A2", value_input_option="USER_ENTERED")
+    old_last = len(existing)
+    new_last = 1 + len(body)
+    if old_last > new_last and headers:
+        last_col = gspread.utils.rowcol_to_a1(1, len(headers)).rstrip("1")
+        ws.batch_clear([f"A{new_last + 1}:{last_col}{old_last}"])
 
 
 def append_consignment_rows(rows: List[Dict[str, Any]]) -> None:
@@ -528,6 +579,7 @@ def append_consignment_rows(rows: List[Dict[str, Any]]) -> None:
     ws = get_or_create_worksheet()
     df_existing = load_consignment_df()
     existing_ids = set(df_existing.get("consignment_id", pd.Series(dtype=str)).astype(str).tolist())
+    headers = _live_consignment_headers(ws)
 
     normalized_rows: List[List[Any]] = []
     for row in rows:
@@ -538,7 +590,7 @@ def append_consignment_rows(rows: List[Dict[str, Any]]) -> None:
         if not new_row["created_at"]:
             new_row["created_at"] = now_iso()
         new_row["updated_at"] = now_iso()
-        normalized_rows.append([new_row.get(col, "") for col in CONSIGNMENT_COLUMNS])
+        normalized_rows.append(project_append_row(headers, new_row)[0])
 
     ws.append_rows(normalized_rows, value_input_option="USER_ENTERED")
 
