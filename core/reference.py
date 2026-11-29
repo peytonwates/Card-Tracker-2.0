@@ -34,11 +34,31 @@ SEALED_TYPE_KEYWORDS = {
 }
 
 
+_SLUG_ACRONYMS = {
+    "wnba": "WNBA",
+    "nba": "NBA",
+    "nfl": "NFL",
+    "mlb": "MLB",
+    "nhl": "NHL",
+    "ufc": "UFC",
+    "wwe": "WWE",
+    "tcg": "TCG",
+    "gx": "GX",
+    "ex": "ex",
+    "vmax": "VMAX",
+    "vstar": "VSTAR",
+}
+
+
 def _title_case_from_slug(slug: str) -> str:
     slug = unquote(str(slug or ""))
     slug = slug.replace("&", " & ")
-    words = [word for word in slug.replace("-", " ").replace("_", " ").split() if word]
-    return " ".join(words).title()
+    words = []
+    for word in slug.replace("-", " ").replace("_", " ").split():
+        if not word:
+            continue
+        words.append(_SLUG_ACRONYMS.get(word.lower(), word.title()))
+    return " ".join(words)
 
 
 def _find_best_title(soup) -> str:
@@ -197,8 +217,8 @@ def _parse_card_from_title(title: str) -> dict:
     return out
 
 
-@st.cache_data(show_spinner=False, ttl=60 * 60 * 12)
-def fetch_reference_details(reference_link: str) -> dict:
+def parse_reference_url(reference_link: str) -> dict:
+    """Read card identity from a PriceCharting or SportsCardsPro product URL. No network."""
     url = clean_text(reference_link)
     result = {
         "image_url": "",
@@ -235,6 +255,23 @@ def fetch_reference_details(reference_link: str) -> dict:
             result["sealed_product_type"] = sealed_type
             if not result["card_name"]:
                 result["card_name"] = _title_case_from_slug(card_slug)
+    if result.get("card_type") == "Pokemon" and not result.get("brand_or_league"):
+        result["brand_or_league"] = "Pokemon TCG"
+    return result
+
+
+@st.cache_data(show_spinner=False, ttl=60 * 60 * 12)
+def fetch_reference_details(reference_link: str) -> dict:
+    result = parse_reference_url(reference_link)
+    url = result.get("reference_link") or ""
+    if not url:
+        return result
+
+    parsed = urlparse(url)
+    host = (parsed.netloc or "").lower()
+    path_parts = [part for part in (parsed.path or "").split("/") if part]
+    if "pricecharting.com" not in host and "sportscardspro.com" not in host:
+        return result
 
     try:
         response = requests.get(url, headers={"User-Agent": "Mozilla/5.0 (CardTracker; Streamlit)"}, timeout=15)
@@ -257,6 +294,4 @@ def fetch_reference_details(reference_link: str) -> dict:
     except Exception:
         pass
 
-    if result.get("card_type") == "Pokemon" and not result.get("brand_or_league"):
-        result["brand_or_league"] = "Pokemon TCG"
     return result
