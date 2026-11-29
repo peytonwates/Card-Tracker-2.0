@@ -19,6 +19,7 @@ from core.config import (
     INVENTORY_COLUMNS,
     SHOW_COLUMNS,
     STATUS_ACTIVE,
+    STATUS_RELIST,
     STATUS_SOLD,
 )
 from core.sheets import append_rows, get_ws_name, update_rows_by_key
@@ -558,11 +559,11 @@ def _is_pokemon_inventory(row: pd.Series) -> bool:
 
 def _inventory_scope_reason(row: pd.Series) -> str:
     status = _status_value(row)
-    eligible_statuses = {_norm(STATUS_ACTIVE), "listed"}
+    eligible_statuses = {_norm(STATUS_ACTIVE), "listed", _norm(STATUS_RELIST)}
     if status not in eligible_statuses:
         if "grad" in status:
             return "GRADING / excluded"
-        return "Not ACTIVE or LISTED"
+        return "Not ACTIVE, LISTED, or RELIST"
 
     if _is_explicit_consignment(row):
         return "Consignment"
@@ -3073,7 +3074,6 @@ with tab_sales:
                                 "show_id": _text(row.get("show_id")),
                                 "show_name": _text(row.get("show_name")),
                                 "sold_transaction_id": shared_batch_id,
-                                "reconciliation_batch_id": shared_batch_id,
                                 "sold_created_at": processed_at,
                                 "sold_updated_at": processed_at,
                                 "updated_at": processed_at,
@@ -3092,6 +3092,8 @@ with tab_sales:
             elif not sales_validation.empty:
                 st.warning("There are no valid rows available to process.")
 
+        except ValueError as exc:
+            st.error(str(exc))
         except Exception as exc:
             st.exception(exc)
 

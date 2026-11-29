@@ -10,7 +10,7 @@ from bs4 import BeautifulSoup
 import streamlit as st
 
 from .cleaning import clean_text, now_iso, to_money
-from .config import INVENTORY_COLUMNS, STATUS_ACTIVE, STATUS_GRADING
+from .config import GRADING_COLUMNS, INVENTORY_COLUMNS, STATUS_ACTIVE, STATUS_GRADING
 from .sheets import get_ws_name, update_rows_by_key
 
 
@@ -49,16 +49,82 @@ def _parse_money(text: str) -> float:
     return to_money(m.group(1))
 
 
+def _label_matches(key: str, label: str) -> bool:
+    if key == label:
+        return True
+    if label not in key:
+        return False
+    rest = key[key.find(label) + len(label):]
+    return not rest[:1].isdigit() and not rest.startswith(".")
+
+
 def _pick(price_map: dict[str, float], labels: list[str]) -> float:
     lower = {k.lower(): v for k, v in price_map.items()}
     for lab in labels:
         if lab.lower() in lower:
             return float(lower[lab.lower()] or 0.0)
-    for k, v in lower.items():
-        for lab in labels:
-            if lab.lower() in k:
-                return float(v or 0.0)
+    for lab in labels:
+        for key, value in lower.items():
+            if _label_matches(key, lab.lower()):
+                return float(value or 0.0)
     return 0.0
+
+
+def _is_grade_label(text: str) -> bool:
+    label = re.sub(r"\s+", " ", str(text or "")).strip().lower()
+    if label in {"ungraded", "raw", "loose", "new", "cib"}:
+        return True
+    return bool(re.fullmatch(r"(psa|bgs|cgc|sgc|grade)\s*\d+(?:\.\d+)?", label))
+
+
+def parse_price_map(html: str) -> dict[str, float]:
+    """Read PriceCharting / SportsCardsPro prices from either table layout.
+
+    The current price guide is one row of grade labels and the next row of
+    prices (`Ungraded | Grade 9 | PSA 10` over `$62.82 -$0.19 | ...`). Older
+    pages use one grade per row (`PSA 9 | $11.50`).
+    """
+    soup = BeautifulSoup(html or "", "lxml")
+    price_map: dict[str, float] = {}
+
+    def remember(label: str, price: float) -> None:
+        if price > 0 and label and label not in price_map:
+            price_map[label] = price
+
+    for table in soup.find_all("table"):
+        rows: list[list[str]] = []
+        for tr in table.find_all("tr"):
+            cells = [
+                re.sub(r"\s+", " ", cell.get_text(" ", strip=True)).strip()
+                for cell in tr.find_all(["td", "th"])
+            ]
+            if any(cells):
+                rows.append(cells)
+
+        for index, cells in enumerate(rows):
+            nonempty = [cell for cell in cells if cell]
+            grade_labels = [cell for cell in cells if _is_grade_label(cell)]
+            aligned = (
+                len(grade_labels) >= 2
+                and len(grade_labels) >= max(1, len(nonempty) - 1)
+            )
+            if aligned and index + 1 < len(rows):
+                prices = rows[index + 1]
+                for col_index, label in enumerate(cells):
+                    if not _is_grade_label(label):
+                        continue
+                    price_text = prices[col_index] if col_index < len(prices) else ""
+                    remember(label, _parse_money(price_text))
+
+            if len(cells) >= 2 and _is_grade_label(cells[0]):
+                price = 0.0
+                for cell in cells[1:]:
+                    price = _parse_money(cell)
+                    if price > 0:
+                        break
+                remember(cells[0], price)
+
+    return price_map
 
 
 @st.cache_data(ttl=60 * 60 * 12, show_spinner=False)
@@ -84,22 +150,8 @@ def fetch_market_prices(reference_link: str) -> dict:
         img = soup.select_one("meta[property='og:image']")
         if img and img.get("content"):
             out["image_url"] = img.get("content", "")
-        price_map = {}
-        for tr in soup.find_all("tr"):
-            cells = tr.find_all(["td", "th"])
-            if len(cells) < 2:
-                continue
-            label = re.sub(r"\s+", " ", cells[0].get_text(" ", strip=True)).strip()
-            if not label:
-                continue
-            price_val = 0.0
-            for c in cells[1:]:
-                price_val = _parse_money(c.get_text(" ", strip=True))
-                if price_val > 0:
-                    break
-            if price_val > 0:
-                price_map[label] = price_val
-        out["raw"] = _pick(price_map, ["Ungraded", "Raw"])
+        price_map = parse_price_map(txt)
+        out["raw"] = _pick(price_map, ["Ungraded", "Raw", "Loose"])
         out["psa9"] = _pick(price_map, ["PSA 9", "Grade 9"])
         out["psa10"] = _pick(price_map, ["PSA 10", "Grade 10"])
         if max(out["raw"], out["psa9"], out["psa10"]) > 0:
@@ -140,10 +192,8 @@ def refresh_market_prices(inventory: pd.DataFrame, limit: int | None = None, inc
         inv_id = clean_text(r.get("inventory_id"))
         if inv_id and market > 0:
             updates[inv_id] = {
-                "market_price": round(market, 2),
                 "market_value": round(market, 2),
                 "market_price_updated_at": now_iso(),
-                "market_price_debug": prices.get("debug", ""),
                 "image_url": clean_text(r.get("image_url")) or prices.get("image_url", ""),
             }
         audit_rows.append({
@@ -154,4 +204,60 @@ def refresh_market_prices(inventory: pd.DataFrame, limit: int | None = None, inc
         })
         time.sleep(0.25)
     changed = update_rows_by_key(get_ws_name("inventory_worksheet", "inventory"), INVENTORY_COLUMNS, "inventory_id", updates)
+    return changed, pd.DataFrame(audit_rows)
+
+
+def refresh_grading_psa_prices(grading: pd.DataFrame) -> tuple[int, pd.DataFrame]:
+    """Fill PSA 9/10 prices on grading rows that have a link and a zero price."""
+    if grading is None or grading.empty:
+        return 0, pd.DataFrame()
+    work = grading.copy()
+    for column in ["grading_row_id", "reference_link", "card_name", "psa9_price", "psa10_price"]:
+        if column not in work.columns:
+            work[column] = ""
+    work["reference_link"] = work["reference_link"].map(clean_text)
+    work = work[work["reference_link"].ne("") & work["grading_row_id"].map(clean_text).ne("")].copy()
+    if work.empty:
+        return 0, pd.DataFrame()
+    psa9 = work["psa9_price"].map(to_money)
+    psa10 = work["psa10_price"].map(to_money)
+    work = work[(psa9 <= 0) | (psa10 <= 0)].copy()
+    if work.empty:
+        return 0, pd.DataFrame()
+
+    updates = {}
+    audit_rows = []
+    fetched: dict[str, dict] = {}
+    for _, row in work.iterrows():
+        link = clean_text(row.get("reference_link"))
+        row_id = clean_text(row.get("grading_row_id"))
+        if link not in fetched:
+            fetched[link] = fetch_market_prices(link)
+            time.sleep(0.2)
+        prices = fetched[link]
+        current9 = to_money(row.get("psa9_price"))
+        current10 = to_money(row.get("psa10_price"))
+        new9 = to_money(prices.get("psa9")) or current9
+        new10 = to_money(prices.get("psa10")) or current10
+        if row_id and (new9 != current9 or new10 != current10):
+            updates[row_id] = {
+                "psa9_price": round(new9, 2),
+                "psa10_price": round(new10, 2),
+                "updated_at": now_iso(),
+            }
+        audit_rows.append({
+            "grading_row_id": row_id,
+            "card_name": row.get("card_name", ""),
+            "psa9_price": new9,
+            "psa10_price": new10,
+            "debug": prices.get("debug", ""),
+        })
+    changed = 0
+    if updates:
+        changed = update_rows_by_key(
+            get_ws_name("grading_worksheet", "grading"),
+            GRADING_COLUMNS,
+            "grading_row_id",
+            updates,
+        )
     return changed, pd.DataFrame(audit_rows)

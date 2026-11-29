@@ -18,14 +18,23 @@ import streamlit as st
 
 from core.business import load_data, refresh_database_cache
 from core.cleaning import clean_text, to_money, money_fmt, now_iso
-from core.config import INVENTORY_COLUMNS, STATUS_ACTIVE, STATUS_LISTED, STATUS_SOLD
-from core.sheets import get_ws_name, update_rows_by_key
+from core.config import INVENTORY_COLUMNS, STATUS_ACTIVE, STATUS_LISTED, STATUS_RELIST, STATUS_SOLD
+from core.market import fetch_market_prices
+from core.purchases import (
+    build_intake_inventory_row,
+    fetch_buyer_orders,
+    guess_from_ebay_title,
+    purchase_worksheet_name,
+    upsert_purchases,
+)
+from core.reference import fetch_reference_details
+from core.sheets import append_rows, call_sheet_write, get_ws_name, update_rows_by_key
 
 
 st.set_page_config(page_title="eBay Store", page_icon="🛒", layout="wide")
 
 st.title("🛒 eBay Store Sync")
-st.caption("Pull active eBay listings, assign them to inventory, then sync sold eBay orders, fees, net proceeds, and profit.")
+st.caption("Pull active eBay listings, assign them to inventory, sync sold orders, and bring eBay purchases into inventory for grading.")
 
 
 # =========================================================
@@ -878,12 +887,12 @@ def _repair_duplicate_ebay_assignments(inv: pd.DataFrame) -> tuple[int, pd.DataF
         updates_by_inventory_id[inv_id] = _clear_ebay_assignment_update(row.get("inventory_status"))
 
     if updates_by_inventory_id:
-        update_rows_by_key(
+        call_sheet_write(lambda: update_rows_by_key(
             get_ws_name("inventory_worksheet", "inventory"),
             INVENTORY_COLUMNS,
             "inventory_id",
             updates_by_inventory_id,
-        )
+        ))
 
     return len(updates_by_inventory_id), dupes, to_clear
 
@@ -2400,7 +2409,7 @@ def _inventory_ready_for_ebay_assignment(inv: pd.DataFrame) -> pd.DataFrame:
         return pd.DataFrame()
 
     ready = inv[
-        inv["inventory_status"].astype(str).str.upper().isin([STATUS_ACTIVE, STATUS_LISTED])
+        inv["inventory_status"].astype(str).str.upper().isin([STATUS_ACTIVE, STATUS_LISTED, STATUS_RELIST])
     ].copy()
 
     if ready.empty:
@@ -2454,7 +2463,7 @@ def _inventory_ready_for_sold_order_assignment(inv: pd.DataFrame) -> pd.DataFram
     ready["inventory_id"] = ready["inventory_id"].astype(str).str.strip()
     ready["inventory_status"] = ready["inventory_status"].astype(str).str.upper().str.strip()
 
-    ready = ready[ready["inventory_status"].isin([STATUS_ACTIVE, STATUS_LISTED])].copy()
+    ready = ready[ready["inventory_status"].isin([STATUS_ACTIVE, STATUS_LISTED, STATUS_RELIST])].copy()
 
     if ready.empty:
         return ready
@@ -2798,12 +2807,12 @@ def _sync_ebay_sales_to_inventory(sync_df: pd.DataFrame) -> tuple[int, pd.DataFr
     if not updates_by_inventory_id:
         return 0, ready_to_update
 
-    update_rows_by_key(
+    call_sheet_write(lambda: update_rows_by_key(
         get_ws_name("inventory_worksheet", "inventory"),
         INVENTORY_COLUMNS,
         "inventory_id",
         updates_by_inventory_id,
-    )
+    ))
 
     return len(updates_by_inventory_id), ready_to_update
 
@@ -3787,12 +3796,12 @@ def _sync_manual_tcgplayer_sales(
     if not updates_by_inventory_id:
         return 0, invalid_df
 
-    update_rows_by_key(
+    call_sheet_write(lambda: update_rows_by_key(
         get_ws_name("inventory_worksheet", "inventory"),
         INVENTORY_COLUMNS,
         "inventory_id",
         updates_by_inventory_id,
-    )
+    ))
 
     return len(updates_by_inventory_id), invalid_df
 
@@ -4130,14 +4139,161 @@ with st.expander("eBay pricing estimator settings", expanded=True):
     )
 
 
-tab_connect, tab_pricing, tab_active, tab_assign, tab_orders, tab_tcgplayer, tab_audit = st.tabs(
+def _render_purchases_tab(ebay_config: dict | None, ebay_ready: bool) -> None:
+    st.subheader("eBay Purchases")
+    st.caption(
+        "Sync cards you bought on eBay, identify the card, and add it to inventory as INTAKE. "
+        "Inspect it on the Grading page. eBay returns about 90 days of buyer orders, so sync on a regular cadence."
+    )
+    days_back = st.selectbox("Days back", [7, 30, 90], index=1, key="ebay_purchase_days")
+    if st.button("Sync eBay purchases", type="primary", disabled=not ebay_ready):
+        access_token = get_access_token_or_stop(ebay_config)
+        with st.spinner("Pulling eBay purchases..."):
+            rows, errors = fetch_buyer_orders(
+                access_token,
+                days_back=int(days_back),
+                environment=(ebay_config or {}).get("environment", "production"),
+            )
+        for message in errors:
+            st.warning(message)
+        inserted, updated = call_sheet_write(lambda: upsert_purchases(rows))
+        refresh_database_cache()
+        st.success(f"Purchase sync saved {inserted:,} new line(s) and updated {updated:,}.")
+        st.rerun()
+
+    purchase_data = load_data()
+    purchases = purchase_data.ebay_purchases if purchase_data.ebay_purchases is not None else pd.DataFrame()
+    if purchases.empty:
+        st.info("No eBay purchases synced yet.")
+        return
+
+    status = purchases["sync_status"].fillna("").astype(str).str.upper().str.strip()
+    new_rows = purchases[status.eq("NEW")].copy()
+    st.metric("Waiting to identify", int(len(new_rows)))
+    if new_rows.empty:
+        st.info("Every synced purchase has been added to inventory or skipped.")
+        return
+
+    preview_cols = ["purchase_date", "title", "seller", "item_price", "shipping", "tax", "total_paid", "order_status"]
+    st.dataframe(
+        new_rows[[column for column in preview_cols if column in new_rows.columns]],
+        use_container_width=True,
+        hide_index=True,
+        column_config={
+            "item_price": st.column_config.NumberColumn("Item", format="$%.2f"),
+            "shipping": st.column_config.NumberColumn("Shipping", format="$%.2f"),
+            "tax": st.column_config.NumberColumn("Tax", format="$%.2f"),
+            "total_paid": st.column_config.NumberColumn("Total", format="$%.2f"),
+        },
+    )
+
+    new_rows["__label"] = new_rows.apply(
+        lambda row: (
+            f"{clean_text(row.get('purchase_date'))} — {clean_text(row.get('title'))} — "
+            f"{money_fmt(row.get('total_paid'))}"
+        ),
+        axis=1,
+    )
+    selected_label = st.selectbox("Purchase to identify", new_rows["__label"].tolist())
+    selected = new_rows[new_rows["__label"].eq(selected_label)].iloc[0]
+    line_id = clean_text(selected.get("ebay_line_item_id"))
+    guess = guess_from_ebay_title(selected.get("title"))
+
+    def _field(name: str, default: str) -> str:
+        key = f"purchase_{name}_{line_id}"
+        if key not in st.session_state:
+            st.session_state[key] = default
+        return key
+
+    reference_key = _field("reference_link", "")
+    reference_link = st.text_input("PriceCharting or SportsCardsPro link", key=reference_key)
+    if st.button("Look up card", disabled=not clean_text(reference_link)):
+        details = fetch_reference_details(reference_link)
+        prices = fetch_market_prices(reference_link)
+        for name in ["card_name", "set_name", "year", "card_number", "variant", "card_subtype", "card_type", "brand_or_league", "image_url"]:
+            if clean_text(details.get(name)):
+                st.session_state[f"purchase_{name}_{line_id}"] = details.get(name)
+        st.session_state[f"purchase_prices_{line_id}"] = prices
+        st.rerun()
+
+    prices = st.session_state.get(f"purchase_prices_{line_id}") or {}
+    cost_col, psa9_col, psa10_col = st.columns(3)
+    cost_col.metric("Your cost", money_fmt(selected.get("total_paid")))
+    psa9_col.metric("PSA 9", money_fmt(prices.get("psa9")))
+    psa10_col.metric("PSA 10", money_fmt(prices.get("psa10")))
+    if prices and clean_text(prices.get("debug")) not in {"", "success"}:
+        st.caption(f"Price lookup: {prices.get('debug')}")
+
+    card_name = st.text_input("Card name", key=_field("card_name", guess.get("card_name", "")))
+    set_name = st.text_input("Set", key=_field("set_name", ""))
+    year = st.text_input("Year", key=_field("year", guess.get("year", "")))
+    card_number = st.text_input("Card number", key=_field("card_number", guess.get("card_number", "")))
+    variant = st.text_input("Variant", key=_field("variant", ""))
+    card_type = st.text_input("Card type", key=_field("card_type", "Pokemon"))
+    brand = st.text_input("Brand / league", key=_field("brand_or_league", ""))
+    image_url = st.text_input("Image URL", key=_field("image_url", ""))
+
+    add_col, skip_col = st.columns(2)
+    with add_col:
+        if st.button("Add to inventory", type="primary", disabled=not clean_text(card_name)):
+            identity = {
+                "card_name": card_name,
+                "set_name": set_name,
+                "year": year,
+                "card_number": card_number,
+                "variant": variant,
+                "card_type": card_type,
+                "brand_or_league": brand,
+                "image_url": image_url,
+                "reference_link": reference_link,
+                "market_value": prices.get("raw") or 0,
+                "product_type": "Card",
+                "condition": "Near Mint",
+                "inventory_type": "Show Inventory",
+            }
+            inventory_row = build_intake_inventory_row(selected.to_dict(), identity)
+            call_sheet_write(lambda: append_rows(
+                get_ws_name("inventory_worksheet", "inventory"),
+                INVENTORY_COLUMNS,
+                [inventory_row],
+            ))
+            call_sheet_write(lambda: update_rows_by_key(
+                purchase_worksheet_name(),
+                [],
+                "ebay_line_item_id",
+                {
+                    line_id: {
+                        "inventory_id": inventory_row["inventory_id"],
+                        "sync_status": "ADDED",
+                        "updated_at": now_iso(),
+                    }
+                },
+            ))
+            refresh_database_cache()
+            st.success(f"Added {card_name} to inventory as INTAKE ({inventory_row['inventory_id']}).")
+            st.rerun()
+    with skip_col:
+        if st.button("Skip"):
+            call_sheet_write(lambda: update_rows_by_key(
+                purchase_worksheet_name(),
+                [],
+                "ebay_line_item_id",
+                {line_id: {"sync_status": "SKIPPED", "updated_at": now_iso()}},
+            ))
+            refresh_database_cache()
+            st.success("Skipped that purchase.")
+            st.rerun()
+
+
+tab_connect, tab_pricing, tab_active, tab_assign, tab_orders, tab_purchases, tab_tcgplayer, tab_audit = st.tabs(
     [
         "0. Connect eBay Account",
         "1. Active Inventory Pricing",
         "2. Pull Active Listings",
         "3. Assign Listings",
         "4. Sold Order Sync",
-        "5. TCGPlayer",
+        "5. Purchases",
+        "6. TCGPlayer",
         "Audit / Raw Data",
     ]
 )
@@ -4145,7 +4301,8 @@ tab_connect, tab_pricing, tab_active, tab_assign, tab_orders, tab_tcgplayer, tab
 with tab_connect:
     _render_ebay_connect_tab(ebay_config)
 
-
+with tab_purchases:
+    _render_purchases_tab(ebay_config, ebay_ready)
 
 
 # =========================================================
@@ -4942,12 +5099,12 @@ with tab_assign:
                     st.warning("No valid assignments found.")
                     st.stop()
 
-                update_rows_by_key(
+                call_sheet_write(lambda: update_rows_by_key(
                     get_ws_name("inventory_worksheet", "inventory"),
                     INVENTORY_COLUMNS,
                     "inventory_id",
                     updates_by_inventory_id,
-                )
+                ))
 
                 refresh_database_cache()
                 st.session_state.pop("ebay_active_listings_df", None)
@@ -6305,12 +6462,12 @@ with tab_tcgplayer:
                 st.info("No TCGPlayer listing changes were detected.")
                 st.stop()
 
-            update_rows_by_key(
+            call_sheet_write(lambda: update_rows_by_key(
                 get_ws_name("inventory_worksheet", "inventory"),
                 INVENTORY_COLUMNS,
                 "inventory_id",
                 updates_by_inventory_id,
-            )
+            ))
 
             refresh_database_cache()
             for state_key in [

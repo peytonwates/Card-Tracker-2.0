@@ -32,6 +32,7 @@ from core.config import (
     STATUS_SOLD,
     INVENTORY_COLUMNS,
 )
+from core.reference import fetch_reference_details
 from core.sheets import get_ws_name, append_rows
 
 
@@ -934,90 +935,7 @@ def _parse_card_from_title(title: str) -> dict:
     return out
 
 
-@st.cache_data(show_spinner=False, ttl=60 * 60 * 12)
-def fetch_reference_details(reference_link: str) -> dict:
-    url = _clean_or_blank(reference_link)
-
-    result = {
-        "image_url": "",
-        "product_type": "Card",
-        "sealed_product_type": "",
-        "card_type": "",
-        "brand_or_league": "",
-        "set_name": "",
-        "year": "",
-        "card_name": "",
-        "card_number": "",
-        "variant": "",
-        "card_subtype": "",
-        "reference_link": url,
-    }
-
-    if not url:
-        return result
-
-    parsed = urlparse(url)
-    host = (parsed.netloc or "").lower()
-    path_parts = [p for p in (parsed.path or "").split("/") if p]
-
-    if "pricecharting.com" not in host and "sportscardspro.com" not in host:
-        return result
-
-    if len(path_parts) >= 3 and path_parts[0].lower() == "game":
-        set_slug = path_parts[1]
-        card_slug = path_parts[2]
-
-        result.update(_parse_set_slug(set_slug))
-
-        title_card = _parse_card_from_slug(card_slug)
-        result.update({k: v for k, v in title_card.items() if v})
-
-        sealed_type = _infer_sealed_type(card_slug, "")
-
-        if sealed_type or not _looks_like_single_card_slug(card_slug):
-            result["product_type"] = "Sealed"
-            result["sealed_product_type"] = sealed_type
-            if not result["card_name"]:
-                result["card_name"] = _title_case_from_slug(card_slug)
-
-    if BeautifulSoup is not None:
-        try:
-            headers = {"User-Agent": "Mozilla/5.0 (CardTracker; Streamlit)"}
-            response = requests.get(url, headers=headers, timeout=15)
-            response.raise_for_status()
-
-            soup = BeautifulSoup(response.text, "html.parser")
-            page_title = _find_best_title(soup)
-            image_url = _find_best_image(soup, url)
-
-            if image_url:
-                result["image_url"] = image_url
-
-            title_details = _parse_card_from_title(page_title)
-
-            for key in ["card_name", "card_number", "variant"]:
-                if not result.get(key) and title_details.get(key):
-                    result[key] = title_details[key]
-
-            sealed_type = _infer_sealed_type(
-                path_parts[2] if len(path_parts) >= 3 else "",
-                page_title,
-            )
-
-            if sealed_type:
-                result["product_type"] = "Sealed"
-                result["sealed_product_type"] = sealed_type
-                if not result["card_name"]:
-                    result["card_name"] = sealed_type
-
-        except Exception:
-            # Slug parsing above is usually good enough; do not block entry if scraping fails.
-            pass
-
-    if result.get("card_type") == "Pokemon" and not result.get("brand_or_league"):
-        result["brand_or_league"] = "Pokemon TCG"
-
-    return result
+# Card identity lookup lives in core.reference.fetch_reference_details.
 
 
 # =========================================================
@@ -3626,11 +3544,15 @@ with tab_add:
                     )
                 )
 
-            _append_inventory_rows(rows)
-            st.session_state["single_prefill_details"] = {}
-            refresh_database_cache()
-            st.success(f"Added {len(rows):,} item(s) to inventory.")
-            st.rerun()
+            try:
+                _append_inventory_rows(rows)
+            except ValueError as exc:
+                st.error(str(exc))
+            else:
+                st.session_state["single_prefill_details"] = {}
+                refresh_database_cache()
+                st.success(f"Added {len(rows):,} item(s) to inventory.")
+                st.rerun()
 
 
 # =========================================================

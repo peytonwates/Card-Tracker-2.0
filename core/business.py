@@ -9,7 +9,7 @@ import streamlit as st
 
 from .config import (
     INVENTORY_COLUMNS, GRADING_COLUMNS, EXPENSE_COLUMNS, MILEAGE_COLUMNS, SHOW_COLUMNS,
-    EBAY_ORDER_COLUMNS, EBAY_LISTING_COLUMNS,
+    EBAY_ORDER_COLUMNS, EBAY_LISTING_COLUMNS, EBAY_PURCHASE_COLUMNS,
     STATUS_ACTIVE, STATUS_GRADING, STATUS_RETURNED, STATUS_SOLD,
 )
 from .cleaning import clean_inventory, clean_generic, clean_text, now_iso, to_money
@@ -25,6 +25,7 @@ def worksheet_names() -> dict[str, str]:
         "shows": get_ws_name("shows_worksheet", "shows"),
         "ebay_orders": get_ws_name("ebay_orders_worksheet", "ebay_orders"),
         "ebay_listings": get_ws_name("ebay_listings_worksheet", "ebay_listings"),
+        "ebay_purchases": get_ws_name("ebay_purchases_worksheet", "ebay_purchases"),
     }
 
 
@@ -37,18 +38,46 @@ class AppData:
     shows: pd.DataFrame
     ebay_orders: pd.DataFrame
     ebay_listings: pd.DataFrame
+    ebay_purchases: pd.DataFrame
+    sheet_warnings: list[str]
+
+
+def _duplicate_header_warning(worksheet_name: str, frame: pd.DataFrame) -> str:
+    duplicates = list(getattr(frame, "attrs", {}).get("duplicate_headers") or [])
+    if not duplicates:
+        return ""
+    return (
+        f"{worksheet_name} has duplicate columns ({', '.join(duplicates)}). "
+        "The app will use the first matching column and will not add or delete columns."
+    )
 
 
 @st.cache_data(ttl=45, show_spinner=False)
 def load_data_cached() -> AppData:
     names = worksheet_names()
-    inv = clean_inventory(read_sheet(names["inventory"], tuple(INVENTORY_COLUMNS)), INVENTORY_COLUMNS)
-    gr = clean_generic(read_sheet(names["grading"], tuple(GRADING_COLUMNS)), GRADING_COLUMNS)
-    exp = clean_generic(read_sheet(names["expenses"], tuple(EXPENSE_COLUMNS)), EXPENSE_COLUMNS)
-    miles = clean_generic(read_sheet(names["mileage"], tuple(MILEAGE_COLUMNS)), MILEAGE_COLUMNS)
-    shows = clean_generic(read_sheet(names["shows"], tuple(SHOW_COLUMNS)), SHOW_COLUMNS)
-    ebay = clean_generic(read_sheet(names["ebay_orders"], tuple(EBAY_ORDER_COLUMNS)), EBAY_ORDER_COLUMNS)
-    listings = clean_generic(read_sheet(names["ebay_listings"], tuple(EBAY_LISTING_COLUMNS)), EBAY_LISTING_COLUMNS)
+    raw_frames = {
+        "inventory": read_sheet(names["inventory"], tuple(INVENTORY_COLUMNS)),
+        "grading": read_sheet(names["grading"], tuple(GRADING_COLUMNS)),
+        "expenses": read_sheet(names["expenses"], tuple(EXPENSE_COLUMNS)),
+        "mileage": read_sheet(names["mileage"], tuple(MILEAGE_COLUMNS)),
+        "shows": read_sheet(names["shows"], tuple(SHOW_COLUMNS)),
+        "ebay_orders": read_sheet(names["ebay_orders"], tuple(EBAY_ORDER_COLUMNS)),
+        "ebay_listings": read_sheet(names["ebay_listings"], tuple(EBAY_LISTING_COLUMNS)),
+        "ebay_purchases": read_sheet(names["ebay_purchases"], tuple(EBAY_PURCHASE_COLUMNS)),
+    }
+    warnings = [
+        message
+        for key, frame in raw_frames.items()
+        if (message := _duplicate_header_warning(names[key], frame))
+    ]
+    inv = clean_inventory(raw_frames["inventory"], INVENTORY_COLUMNS)
+    gr = clean_generic(raw_frames["grading"], GRADING_COLUMNS)
+    exp = clean_generic(raw_frames["expenses"], EXPENSE_COLUMNS)
+    miles = clean_generic(raw_frames["mileage"], MILEAGE_COLUMNS)
+    shows = clean_generic(raw_frames["shows"], SHOW_COLUMNS)
+    ebay = clean_generic(raw_frames["ebay_orders"], EBAY_ORDER_COLUMNS)
+    listings = clean_generic(raw_frames["ebay_listings"], EBAY_LISTING_COLUMNS)
+    purchases = clean_generic(raw_frames["ebay_purchases"], EBAY_PURCHASE_COLUMNS)
 
     for df, cols in [
         (gr, ["submission_date", "estimated_return_date", "returned_date", "created_at", "updated_at"]),
@@ -60,7 +89,7 @@ def load_data_cached() -> AppData:
         for c in cols:
             if c in df.columns:
                 df[f"__{c}_dt"] = pd.to_datetime(df[c], errors="coerce")
-    return AppData(inv, gr, exp, miles, shows, ebay, listings)
+    return AppData(inv, gr, exp, miles, shows, ebay, listings, purchases, warnings)
 
 
 def refresh_database_cache():
@@ -72,8 +101,20 @@ def load_data(force_refresh: bool = False) -> AppData:
     if force_refresh:
         refresh_database_cache()
     data = load_data_cached()
+    for message in data.sheet_warnings:
+        st.warning(message)
     inv_synced = apply_grading_fees_to_inventory_df(data.inventory, data.grading)
-    return AppData(inv_synced, data.grading, data.expenses, data.mileage, data.shows, data.ebay_orders, data.ebay_listings)
+    return AppData(
+        inv_synced,
+        data.grading,
+        data.expenses,
+        data.mileage,
+        data.shows,
+        data.ebay_orders,
+        data.ebay_listings,
+        data.ebay_purchases,
+        data.sheet_warnings,
+    )
 
 
 def grading_fee_map(grading: pd.DataFrame) -> dict[str, float]:
