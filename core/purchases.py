@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import re
 import uuid
 import xml.etree.ElementTree as ET
 from datetime import datetime, timedelta, timezone
@@ -331,17 +330,11 @@ def build_intake_inventory_row(purchase: dict, identity: dict) -> dict:
 
 
 def guess_from_ebay_title(title: str) -> dict:
-    text = clean_text(title)
-    number = ""
-    hash_match = re.search(r"#\s*([A-Za-z0-9]+)", text)
-    slash_match = re.search(r"\b(\d{1,4})\s*/\s*\d{1,4}\b", text)
-    if hash_match:
-        number = hash_match.group(1)
-    elif slash_match:
-        number = slash_match.group(1)
-    year_match = re.search(r"\b((?:19|20)\d{2})\b", text)
+    from .card_match import parse_listing_title
+
+    parsed = parse_listing_title(title)
     return {
-        "card_name": text[:120],
-        "card_number": number,
-        "year": year_match.group(1) if year_match else "",
+        "card_name": parsed.get("name") or clean_text(title)[:120],
+        "card_number": parsed.get("number") or "",
+        "year": parsed.get("year") or "",
     }

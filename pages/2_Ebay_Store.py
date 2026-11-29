@@ -18,16 +18,14 @@ import streamlit as st
 
 from core.business import load_data, refresh_database_cache
 from core.cleaning import clean_text, to_money, money_fmt, now_iso
-from core.config import INVENTORY_COLUMNS, STATUS_ACTIVE, STATUS_LISTED, STATUS_RELIST, STATUS_SOLD
-from core.market import fetch_market_prices
+from core.card_match import draft_from_title, draft_purchase, review_record, snapshot_reference_link
+from core.config import CARD_TYPE_OPTIONS, INVENTORY_COLUMNS, STATUS_ACTIVE, STATUS_LISTED, STATUS_RELIST, STATUS_SOLD
 from core.purchases import (
     build_intake_inventory_row,
     fetch_buyer_orders,
-    guess_from_ebay_title,
     purchase_worksheet_name,
     upsert_purchases,
 )
-from core.reference import fetch_reference_details
 from core.sheets import append_rows, call_sheet_write, get_ws_name, update_rows_by_key
 
 
@@ -4142,8 +4140,8 @@ with st.expander("eBay pricing estimator settings", expanded=True):
 def _render_purchases_tab(ebay_config: dict | None, ebay_ready: bool) -> None:
     st.subheader("eBay Purchases")
     st.caption(
-        "Sync cards you bought on eBay, identify the card, and add it to inventory as INTAKE. "
-        "Inspect it on the Grading page. eBay returns about 90 days of buyer orders, so sync on a regular cadence."
+        "Sync cards you bought on eBay, review the suggested matches, and add the batch to inventory as INTAKE. "
+        "Inspect them on the Grading page. eBay returns about 90 days of buyer orders, so sync on a regular cadence."
     )
     days_back = st.selectbox("Days back", [7, 30, 90], index=1, key="ebay_purchase_days")
     if st.button("Sync eBay purchases", type="primary", disabled=not ebay_ready):
@@ -4169,119 +4167,242 @@ def _render_purchases_tab(ebay_config: dict | None, ebay_ready: bool) -> None:
 
     status = purchases["sync_status"].fillna("").astype(str).str.upper().str.strip()
     new_rows = purchases[status.eq("NEW")].copy()
-    st.metric("Waiting to identify", int(len(new_rows)))
     if new_rows.empty:
         st.info("Every synced purchase has been added to inventory or skipped.")
         return
 
-    preview_cols = ["purchase_date", "title", "seller", "item_price", "shipping", "tax", "total_paid", "order_status"]
-    st.dataframe(
-        new_rows[[column for column in preview_cols if column in new_rows.columns]],
+    st.caption(
+        "Find guide matches reads each eBay title, searches PriceCharting for Pokemon and "
+        "SportsCardsPro for sports, and fills the closest card. Confidence of 78 or higher "
+        "is marked Add. Lower scores stay on Leave so you can correct them. Edit the table, "
+        "then submit once."
+    )
+    drafts = st.session_state.setdefault("ebay_purchase_drafts", {})
+    st.session_state.setdefault("ebay_purchase_editor_version", 0)
+    purchase_warning = st.session_state.pop("ebay_purchase_warn", "")
+    purchase_flash = st.session_state.pop("ebay_purchase_flash", "")
+    if purchase_warning:
+        st.warning(purchase_warning)
+    if purchase_flash:
+        st.success(purchase_flash)
+    control_match, control_redo, control_limit = st.columns([1.3, 1.8, 1])
+    with control_redo:
+        redo_matches = st.checkbox(
+            "Redo rows that already have a suggestion",
+            value=False,
+            key="ebay_purchase_redo_matches",
+        )
+    with control_limit:
+        match_limit = int(st.number_input(
+            "Matches per click",
+            min_value=1,
+            max_value=80,
+            value=30,
+            key="ebay_purchase_match_limit",
+        ))
+    with control_match:
+        st.write("")
+        st.write("")
+        find_matches = st.button("Find guide matches", type="primary")
+
+    ordered = new_rows.copy()
+    for column in ("purchase_date", "title", "ebay_line_item_id"):
+        if column not in ordered.columns:
+            ordered[column] = ""
+    ordered = ordered.sort_values(["purchase_date", "title", "ebay_line_item_id"], kind="mergesort")
+
+    if find_matches:
+        pending = []
+        for _, purchase in ordered.iterrows():
+            line_id = clean_text(purchase.get("ebay_line_item_id"))
+            existing = drafts.get(line_id) or {}
+            if existing.get("reference_link") and not redo_matches:
+                continue
+            pending.append(purchase)
+        pending = pending[:match_limit]
+        if not pending:
+            st.info("Every waiting purchase already has a suggestion. Turn on redo to search them again.")
+        else:
+            progress = st.progress(0.0, text="Matching purchases to the price guide...")
+            for index, purchase in enumerate(pending, start=1):
+                line_id = clean_text(purchase.get("ebay_line_item_id"))
+                title = purchase.get("title")
+                try:
+                    drafts[line_id] = draft_purchase(title)
+                except Exception as exc:
+                    fallback = draft_from_title(title)
+                    fallback["note"] = f"Lookup failed: {str(exc)[:140]}"
+                    drafts[line_id] = fallback
+                progress.progress(index / len(pending), text=f"Matched {index} of {len(pending)}")
+            st.session_state.ebay_purchase_editor_version += 1
+            st.rerun()
+
+    records = [
+        review_record(purchase.to_dict(), drafts.get(clean_text(purchase.get("ebay_line_item_id"))))
+        for _, purchase in ordered.iterrows()
+    ]
+    editor_frame = pd.DataFrame(records)
+    high_confidence = int((editor_frame["confidence"] >= 78).sum()) if not editor_frame.empty else 0
+    ready_col, high_col = st.columns(2)
+    ready_col.metric("Waiting to review", int(len(editor_frame)))
+    high_col.metric("High-confidence matches", high_confidence)
+
+    edited = st.data_editor(
+        editor_frame,
+        key=f"ebay_purchase_editor_{st.session_state.ebay_purchase_editor_version}",
         use_container_width=True,
         hide_index=True,
+        num_rows="fixed",
+        height=640,
+        disabled=[
+            "confidence",
+            "purchase_date",
+            "ebay_title",
+            "total_paid",
+            "ungraded",
+            "psa9",
+            "psa10",
+            "guide",
+            "note",
+            "ebay_line_item_id",
+        ],
         column_config={
-            "item_price": st.column_config.NumberColumn("Item", format="$%.2f"),
-            "shipping": st.column_config.NumberColumn("Shipping", format="$%.2f"),
-            "tax": st.column_config.NumberColumn("Tax", format="$%.2f"),
-            "total_paid": st.column_config.NumberColumn("Total", format="$%.2f"),
+            "action": st.column_config.SelectboxColumn("Action", options=["Add", "Skip", "Leave"], required=True),
+            "confidence": st.column_config.NumberColumn("Confidence", min_value=0, max_value=99, format="%d"),
+            "purchase_date": st.column_config.TextColumn("Date"),
+            "ebay_title": st.column_config.TextColumn("eBay title", width="large"),
+            "total_paid": st.column_config.NumberColumn("Your cost", format="$%.2f"),
+            "card_name": st.column_config.TextColumn("Card name", width="medium"),
+            "set_name": st.column_config.TextColumn("Set", width="medium"),
+            "year": st.column_config.TextColumn("Year"),
+            "card_number": st.column_config.TextColumn("Number"),
+            "variant": st.column_config.TextColumn("Variant"),
+            "ungraded": st.column_config.NumberColumn("Ungraded", format="$%.2f"),
+            "psa9": st.column_config.NumberColumn("PSA 9", format="$%.2f"),
+            "psa10": st.column_config.NumberColumn("PSA 10", format="$%.2f"),
+            "reference_link": st.column_config.TextColumn("Guide link", width="medium"),
+            "card_type": st.column_config.SelectboxColumn("Card type", options=CARD_TYPE_OPTIONS, required=True),
+            "brand_or_league": st.column_config.TextColumn("Brand / league"),
+            "guide": st.column_config.TextColumn("Matched card", width="large"),
+            "note": st.column_config.TextColumn("Why this score", width="large"),
+            "ebay_line_item_id": st.column_config.TextColumn("Line id"),
         },
     )
 
-    new_rows["__label"] = new_rows.apply(
-        lambda row: (
-            f"{clean_text(row.get('purchase_date'))} — {clean_text(row.get('title'))} — "
-            f"{money_fmt(row.get('total_paid'))}"
-        ),
-        axis=1,
-    )
-    selected_label = st.selectbox("Purchase to identify", new_rows["__label"].tolist())
-    selected = new_rows[new_rows["__label"].eq(selected_label)].iloc[0]
-    line_id = clean_text(selected.get("ebay_line_item_id"))
-    guess = guess_from_ebay_title(selected.get("title"))
+    pull_col, submit_col = st.columns(2)
+    with pull_col:
+        refresh_links = st.button("Re-pull edited guide links")
+    with submit_col:
+        submit_reviews = st.button("Submit reviewed purchases", type="primary")
 
-    def _field(name: str, default: str) -> str:
-        key = f"purchase_{name}_{line_id}"
-        if key not in st.session_state:
-            st.session_state[key] = default
-        return key
-
-    reference_key = _field("reference_link", "")
-    reference_link = st.text_input("PriceCharting or SportsCardsPro link", key=reference_key)
-    if st.button("Look up card", disabled=not clean_text(reference_link)):
-        details = fetch_reference_details(reference_link)
-        prices = fetch_market_prices(reference_link)
-        for name in ["card_name", "set_name", "year", "card_number", "variant", "card_subtype", "card_type", "brand_or_league", "image_url"]:
-            if clean_text(details.get(name)):
-                st.session_state[f"purchase_{name}_{line_id}"] = details.get(name)
-        st.session_state[f"purchase_prices_{line_id}"] = prices
+    if refresh_links:
+        refreshed = 0
+        for _, row in edited.iterrows():
+            line_id = clean_text(row.get("ebay_line_item_id"))
+            link = clean_text(row.get("reference_link"))
+            if "pricecharting.com" not in link and "sportscardspro.com" not in link:
+                continue
+            current = dict(drafts.get(line_id) or draft_from_title(row.get("ebay_title")))
+            for field in ("card_name", "set_name", "year", "card_number", "variant", "card_type", "brand_or_league", "action"):
+                current[field] = row.get(field)
+            snapshot = snapshot_reference_link(link)
+            if snapshot.get("card_name"):
+                for field in (
+                    "card_name", "set_name", "year", "card_number", "variant", "card_type",
+                    "brand_or_league", "reference_link", "image_url", "ungraded", "psa9", "psa10",
+                    "guide", "note", "confidence",
+                ):
+                    if field in snapshot:
+                        current[field] = snapshot[field]
+                current["action"] = row.get("action") or current.get("action") or "Leave"
+                refreshed += 1
+            else:
+                current["note"] = snapshot.get("note") or "That link could not be opened."
+                current["reference_link"] = link
+            drafts[line_id] = current
+        st.session_state.ebay_purchase_editor_version += 1
+        if refreshed:
+            st.session_state["ebay_purchase_flash"] = f"Re-read {refreshed} guide link(s)."
+        else:
+            st.session_state["ebay_purchase_warn"] = "No PriceCharting or SportsCardsPro links were filled in."
         st.rerun()
 
-    prices = st.session_state.get(f"purchase_prices_{line_id}") or {}
-    cost_col, psa9_col, psa10_col = st.columns(3)
-    cost_col.metric("Your cost", money_fmt(selected.get("total_paid")))
-    psa9_col.metric("PSA 9", money_fmt(prices.get("psa9")))
-    psa10_col.metric("PSA 10", money_fmt(prices.get("psa10")))
-    if prices and clean_text(prices.get("debug")) not in {"", "success"}:
-        st.caption(f"Price lookup: {prices.get('debug')}")
-
-    card_name = st.text_input("Card name", key=_field("card_name", guess.get("card_name", "")))
-    set_name = st.text_input("Set", key=_field("set_name", ""))
-    year = st.text_input("Year", key=_field("year", guess.get("year", "")))
-    card_number = st.text_input("Card number", key=_field("card_number", guess.get("card_number", "")))
-    variant = st.text_input("Variant", key=_field("variant", ""))
-    card_type = st.text_input("Card type", key=_field("card_type", "Pokemon"))
-    brand = st.text_input("Brand / league", key=_field("brand_or_league", ""))
-    image_url = st.text_input("Image URL", key=_field("image_url", ""))
-
-    add_col, skip_col = st.columns(2)
-    with add_col:
-        if st.button("Add to inventory", type="primary", disabled=not clean_text(card_name)):
+    if submit_reviews:
+        purchases_by_line = {
+            clean_text(row.get("ebay_line_item_id")): row.to_dict()
+            for _, row in ordered.iterrows()
+        }
+        inventory_rows = []
+        updates: dict[str, dict] = {}
+        skipped_names = 0
+        for _, row in edited.iterrows():
+            action = clean_text(row.get("action")).title()
+            line_id = clean_text(row.get("ebay_line_item_id"))
+            if not line_id or line_id not in purchases_by_line:
+                continue
+            if action == "Skip":
+                updates[line_id] = {"sync_status": "SKIPPED", "updated_at": now_iso()}
+                continue
+            if action != "Add":
+                continue
+            card_name = clean_text(row.get("card_name"))
+            if not card_name:
+                skipped_names += 1
+                continue
+            card_type = clean_text(row.get("card_type"))
+            if card_type not in CARD_TYPE_OPTIONS:
+                card_type = "Pokemon"
+            draft = drafts.get(line_id) or {}
             identity = {
                 "card_name": card_name,
-                "set_name": set_name,
-                "year": year,
-                "card_number": card_number,
-                "variant": variant,
+                "set_name": clean_text(row.get("set_name")),
+                "year": clean_text(row.get("year")),
+                "card_number": clean_text(row.get("card_number")),
+                "variant": clean_text(row.get("variant")),
                 "card_type": card_type,
-                "brand_or_league": brand,
-                "image_url": image_url,
-                "reference_link": reference_link,
-                "market_value": prices.get("raw") or 0,
+                "brand_or_league": clean_text(row.get("brand_or_league")),
+                "image_url": clean_text(draft.get("image_url")),
+                "reference_link": clean_text(row.get("reference_link")),
+                "market_value": row.get("ungraded") or 0,
                 "product_type": "Card",
                 "condition": "Near Mint",
                 "inventory_type": "Show Inventory",
             }
-            inventory_row = build_intake_inventory_row(selected.to_dict(), identity)
-            call_sheet_write(lambda: append_rows(
-                get_ws_name("inventory_worksheet", "inventory"),
-                INVENTORY_COLUMNS,
-                [inventory_row],
-            ))
-            call_sheet_write(lambda: update_rows_by_key(
-                purchase_worksheet_name(),
-                [],
-                "ebay_line_item_id",
-                {
-                    line_id: {
-                        "inventory_id": inventory_row["inventory_id"],
-                        "sync_status": "ADDED",
-                        "updated_at": now_iso(),
-                    }
-                },
-            ))
+            inventory_row = build_intake_inventory_row(purchases_by_line[line_id], identity)
+            inventory_rows.append(inventory_row)
+            updates[line_id] = {
+                "inventory_id": inventory_row["inventory_id"],
+                "sync_status": "ADDED",
+                "updated_at": now_iso(),
+            }
+        if not inventory_rows and not any(item.get("sync_status") == "SKIPPED" for item in updates.values()):
+            st.info("Nothing was marked Add or Skip.")
+        else:
+            if inventory_rows:
+                call_sheet_write(lambda: append_rows(
+                    get_ws_name("inventory_worksheet", "inventory"),
+                    INVENTORY_COLUMNS,
+                    inventory_rows,
+                ))
+            if updates:
+                call_sheet_write(lambda: update_rows_by_key(
+                    purchase_worksheet_name(),
+                    [],
+                    "ebay_line_item_id",
+                    updates,
+                ))
+            for line_id in updates:
+                drafts.pop(line_id, None)
             refresh_database_cache()
-            st.success(f"Added {card_name} to inventory as INTAKE ({inventory_row['inventory_id']}).")
-            st.rerun()
-    with skip_col:
-        if st.button("Skip"):
-            call_sheet_write(lambda: update_rows_by_key(
-                purchase_worksheet_name(),
-                [],
-                "ebay_line_item_id",
-                {line_id: {"sync_status": "SKIPPED", "updated_at": now_iso()}},
-            ))
-            refresh_database_cache()
-            st.success("Skipped that purchase.")
+            st.session_state.ebay_purchase_editor_version += 1
+            if skipped_names:
+                st.session_state["ebay_purchase_warn"] = (
+                    f"{skipped_names} row(s) marked Add had no card name, so they were left waiting."
+                )
+            st.session_state["ebay_purchase_flash"] = (
+                f"Added {len(inventory_rows):,} card(s) to inventory as INTAKE and skipped "
+                f"{sum(1 for item in updates.values() if item.get('sync_status') == 'SKIPPED'):,}."
+            )
             st.rerun()
 
 
